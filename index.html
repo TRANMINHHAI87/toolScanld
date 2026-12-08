@@ -134,6 +134,9 @@ button { cursor: pointer; }
 @media (max-width: 980px) {
     .grid-2 { grid-template-columns: 1fr; }
     .ntab span.lbl-long { display: none; }
+    /* Màn hẹp: tiêu đề xuống 2-3 dòng, nếu dính sẽ che mất thanh tab & chiếm chỗ form -> chỉ giữ thanh tab dính trên cùng */
+    .topbar { position: static; }
+    .navtabs { top: 0; }
 }
 @media (min-width: 981px) {
     .ntab span.lbl-short { display: none; }
@@ -316,6 +319,10 @@ button { cursor: pointer; }
 }
 .fg input.warn-len { border-color: var(--danger); background: #fff5f5; }
 .fg input.need-check { border-color: #f59f00; background: #fff9db; box-shadow: 0 0 0 2px rgba(245, 159, 0, 0.18); }
+/* Đọc xong tự chuyển tới form Kê khai để soát; Lưu xong tự quay lại màn chụp/quét */
+.review-flash { animation: reviewFlash 1.6s ease-out 1; }
+@keyframes reviewFlash { 0% { box-shadow: 0 0 0 0 rgba(22, 163, 74, 0.55), var(--shadow); } 100% { box-shadow: 0 0 0 16px rgba(22, 163, 74, 0), var(--shadow); } }
+@media (min-width: 981px) { .only-narrow { display: none !important; } }
 .char-cnt { font-size: 11px; font-weight: 600; color: var(--muted); }
 .char-cnt.over { color: var(--danger); font-weight: 800; }
 
@@ -756,13 +763,16 @@ table.cif-tbl input.cell-in:focus, table.cif-tbl select.cell-in:focus {
             </div>
 
             <!-- Cột phải: Kê khai chi tiết khách hàng chuẩn Agribank CIF -->
-            <div class="card">
+            <div class="card" id="cccdFormCard">
                 <div class="card-hd">
                     <div>
                         <h2 class="card-title" id="formModeTitle">✍️ Kê Khai Thông Tin Khách Hàng (Chuẩn Mở CIF)</h2>
                         <p class="sub-hint">Tự động điền từ QR + Ảnh chụp 2 mặt; tự ánh xạ 34 Tỉnh/TP &amp; 3.322 Phường/Xã mới.</p>
                     </div>
-                    <span id="editingRecordBadge" class="badge warn" hidden>Đang sửa KH</span>
+                    <div class="btn-row">
+                        <span id="editingRecordBadge" class="badge warn" hidden>Đang sửa KH</span>
+                        <button type="button" id="btnBackToCam" class="btn btn-sm only-narrow" title="Quay lên khung camera để chụp / quét (không lưu)">📸 Về màn chụp</button>
+                    </div>
                 </div>
 
                 <div class="form-grid">
@@ -5459,7 +5469,9 @@ const CardCam = (function () {
         prevThumb: null, stableMs: 0, lastTs: 0, lastSharp: 0,
         refThumb: null, refSharp: 0, flipSeen: false,
         pendingQrSide: null, pendingSince: 0,
-        deepBusy: false, lastDeep: 0, rr: 0, lastQrRaw: '', lastQrAt: 0
+        deepBusy: false, lastDeep: 0, rr: 0, lastQrRaw: '', lastQrAt: 0,
+        paused: false,           // đang soát form sau khi đọc xong -> không tự quét / tự chụp
+        awaitNew: false, awaitRef: null, ignoreQr: '', ignoreQrUntil: 0   // vừa Lưu: chờ cất thẻ cũ / đưa thẻ mới
     };
     const isAuto = () => $('chipCamAuto').classList.contains('on');
     const isQrOnly = () => $('chipCamQrOnly').classList.contains('on');
@@ -5708,15 +5720,23 @@ const CardCam = (function () {
         setRing(0);
         $('camFrame').classList.remove('steady', 'qr');
         if (AppState.draft.qrRaw) {
-            setHint('✓ Đủ 2 mặt + QR — soát form rồi bấm 💾 Lưu (camera chờ KH tiếp)', true);
+            toast('✅ Đủ 2 mặt + QR — soát thông tin rồi bấm 💾 Lưu (lưu xong tự quay lại chụp)', 3500);
+            goToReview();
+            setHint('✓ Đủ 2 mặt + QR — đang soát form; bấm 💾 Lưu là quay lại chụp KH tiếp', true);
         } else {
             setHint('✓ Đủ 2 mặt (không thấy QR) — đang đọc chữ OCR...', true);
-            await runFullCccdAnalysis();
-            setHint('✓ Đủ 2 mặt — soát các ô viền vàng rồi bấm 💾 Lưu', true);
+            await runFullCccdAnalysis();   // đọc xong sẽ tự chuyển tới form để soát
+            setHint('✓ Đủ 2 mặt — soát các ô viền vàng rồi bấm 💾 Lưu (lưu xong tự quay lại chụp)', true);
         }
     }
 
     async function onQr(hit, srcCanvas) {
+        if (st.paused) return;   // đang soát form: bỏ qua (kể cả kết quả "cứu QR" trả về muộn)
+        if (st.ignoreQr && hit.data === st.ignoreQr && (st.awaitNew || performance.now() < st.ignoreQrUntil)) {
+            setHint('Đây là thẻ vừa lưu — cất thẻ đi, đưa thẻ KH tiếp theo vào khung');
+            return;
+        }
+        if (st.awaitNew || st.ignoreQr) { st.awaitNew = false; st.awaitRef = null; st.ignoreQr = ''; }
         const parsed = C.parseAnyQrContent(hit.data);
         if (parsed.type !== 'cccd') { setHint('Mã QR này không phải CCCD (' + parsed.badge + ') — đưa thẻ CCCD vào khung'); return; }
         const now = Date.now();
@@ -5787,12 +5807,17 @@ const CardCam = (function () {
         st.lastTs = now;
         let delay = 70;
         try {
-            const idle = !$('busyOverlay').hidden || !$('cropModal').hidden || st.busy || $('tab-cccd').hidden;
+            const idle = !$('busyOverlay').hidden || !$('cropModal').hidden || st.busy || st.paused || $('tab-cccd').hidden;
             const done = st.captured.front && st.captured.back && !isQrOnly();
             if (!idle && !done && video.readyState >= 2 && video.videoWidth) {
                 layoutFrame();
                 if (!grabGuide(AppState.draft.qrRaw && !isQrOnly() ? 720 : 1100)) throw 0;
                 const m = measure();
+                // Vừa Lưu xong: chờ khung hình đổi hẳn (đã cất thẻ cũ / đưa thẻ mới) rồi mới tự chụp — tránh chụp lại đúng thẻ vừa lưu
+                if (st.awaitNew) {
+                    if (!st.awaitRef) st.awaitRef = m.g;
+                    else if (thumbDiff(st.awaitRef, m.g) > 24) { st.awaitNew = false; st.awaitRef = null; setHint('Đưa thẻ vào khung — mặt có QR sẽ tự nhận & tự chụp'); }
+                }
                 const stable = m.diff < 5;
                 st.stableMs = stable ? st.stableMs + dt : 0;
                 const present = m.sd > 16 && m.sharp > 4;
@@ -5802,9 +5827,9 @@ const CardCam = (function () {
                 if (isQrOnly() || !AppState.draft.qrRaw || (!st.captured.front && !st.captured.back)) {
                     const hit = await quickQr();
                     if (hit) await onQr(hit, work);
-                    else if (present && st.stableMs > 350 && (isQrOnly() || !AppState.draft.qrRaw)) maybeDeepRescue();
+                    else if (present && st.stableMs > 350 && !st.awaitNew && (isQrOnly() || !AppState.draft.qrRaw)) maybeDeepRescue();
                 }
-                if (!isQrOnly() && st.running) {
+                if (!isQrOnly() && st.running && !st.awaitNew) {
                     // 2) Có QR -> chụp mặt chứa QR khi đã đứng yên ~0,3s (hoặc quá 1,2s)
                     if (st.pendingQrSide && isAuto()) {
                         if (st.stableMs > 280 || now - st.pendingSince > 1200) await capture(st.pendingQrSide, 'qr');
@@ -5892,8 +5917,25 @@ const CardCam = (function () {
         if (!silent) setHint('Camera đang tắt — bấm "▶ Bật Camera"');
         updateSteps();
     }
-    // Gọi sau khi Lưu KH / làm mới form: sẵn sàng cho thẻ tiếp theo
-    function resetForNext(keepHint) {
+    // Đang soát form sau khi đọc xong: tạm dừng tự quét / tự chụp (camera vẫn mở để quay lại chụp KH tiếp ngay)
+    function pause() {
+        st.paused = true; st.pendingQrSide = null; st.stableMs = 0;
+        setRing(0);
+        $('camFrame').classList.remove('steady');
+        if (st.running) setHint('⏸ Đang soát thông tin KH — bấm 💾 Lưu để chụp khách tiếp theo', true);
+    }
+    function resume() { if (st.paused) resetForNext(); }
+    // Vừa Lưu KH: không tự chụp / tự đọc lại đúng thẻ vừa lưu nếu thẻ đó còn nằm trong khung
+    function armForNext(savedQr) {
+        if (isQrOnly()) return;
+        st.awaitNew = true; st.awaitRef = null;
+        st.ignoreQr = savedQr || ''; st.ignoreQrUntil = performance.now() + 10000;
+        if (st.running) setHint('✅ Đã lưu — cất thẻ vừa làm, đưa thẻ KH tiếp theo vào khung', true);
+    }
+    // Gọi sau khi Lưu KH / làm mới form: sẵn sàng cho thẻ tiếp theo (keepArm: giữ trạng thái "chờ thẻ mới" khi chỉ bật lại camera)
+    function resetForNext(keepArm) {
+        st.paused = false;
+        if (!keepArm) { st.awaitNew = false; st.awaitRef = null; st.ignoreQr = ''; st.ignoreQrUntil = 0; }
         const d = AppState.draft;
         st.captured = { front: !!d.frontCroppedUrl, back: !!d.backCroppedUrl };
         st.firstSide = d.frontCroppedUrl ? 'front' : d.backCroppedUrl ? 'back' : null;
@@ -5902,13 +5944,17 @@ const CardCam = (function () {
         setRing(0);
         updateSteps();
         if (!st.running) return;
-        if (isQrOnly()) setHint('🚀 Chế độ chỉ QR: đưa lần lượt từng thẻ vào khung — tự thêm vào DS Mở CIF');
+        if (st.awaitNew && !isQrOnly()) setHint('✅ Đã lưu — cất thẻ vừa làm, đưa thẻ KH tiếp theo vào khung', true);
+        else if (isQrOnly()) setHint('🚀 Chế độ chỉ QR: đưa lần lượt từng thẻ vào khung — tự thêm vào DS Mở CIF');
         else if (st.captured.front && st.captured.back) setHint('✓ Đã có đủ 2 mặt — bấm 💾 Lưu hoặc ↺ Chụp lại', true);
         else if (st.captured.front || st.captured.back) setHint('Đưa ' + sideVi(st.captured.front ? 'back' : 'front') + ' vào khung');
         else setHint('Đưa thẻ vào khung — mặt có QR sẽ tự nhận & tự chụp');
     }
 
-    $('btnCamToggle').onclick = () => st.running ? stop() : start();
+    $('btnCamToggle').onclick = () => {
+        if (st.running) { stop(); ReviewNav.camWasOn = false; }   // người dùng chủ động tắt -> Lưu xong không tự bật lại
+        else start();
+    };
     $('btnCamSwitch').onclick = () => {
         if (st.devices.length < 2) return;
         st.devIdx = (st.devIdx + 1) % st.devices.length;
@@ -5925,6 +5971,7 @@ const CardCam = (function () {
         if (isQrOnly()) { toast('Đang ở chế độ "Chỉ quét QR" — tắt chế độ này để chụp ảnh'); return; }
         const side = nextManualSide();
         if (!side) { toast('Đã đủ 2 mặt — bấm ↺ Chụp lại nếu muốn chụp lại'); return; }
+        st.paused = false; st.awaitNew = false;   // bấm chụp tay = chủ động chụp thẻ đang trong khung
         await capture(side, 'manual');
     };
     $('btnCamRedo').onclick = () => {
@@ -5949,7 +5996,7 @@ const CardCam = (function () {
     });
     document.addEventListener('visibilitychange', () => { if (document.hidden && st.running) stop(); });
 
-    const api = { start, stop, resetForNext, isRunning: () => st.running, _st: st };
+    const api = { start, stop, resetForNext, pause, resume, armForNext, isRunning: () => st.running, isPaused: () => st.paused, _st: st };
     window.__CardCam = api;
     updateSteps();
     return api;
@@ -6388,6 +6435,80 @@ function swapDraftSides() {
     [d.frontQuad, d.backQuad] = [d.backQuad, d.frontQuad];
 }
 
+// ================= ĐIỀU HƯỚNG: đọc xong -> chuyển tới form Kê khai để soát; Lưu xong -> quay lại màn chụp/quét =================
+const ReviewNav = { camWasOn: false };
+function currentTabName() { const b = document.querySelector('.ntab.active'); return b ? b.dataset.tab : 'cccd'; }
+function stickyTopOffset() {
+    const tb = document.querySelector('.topbar'), nav = document.querySelector('.navtabs');
+    const tbH = tb && getComputedStyle(tb).position === 'sticky' ? tb.offsetHeight : 0;
+    const navTop = nav && getComputedStyle(nav).position === 'sticky' ? (parseFloat(getComputedStyle(nav).top) || 0) : 0;
+    return Math.max(tbH, navTop) + (nav ? nav.offsetHeight : 0) + 10;
+}
+// Thanh tab luôn nằm ngay dưới thanh tiêu đề (tiêu đề xuống dòng ở màn vừa thì không bị che mất tab)
+function syncStickyNav() {
+    const tb = document.querySelector('.topbar'), nav = document.querySelector('.navtabs');
+    if (!tb || !nav) return;
+    nav.style.top = getComputedStyle(tb).position === 'sticky' ? tb.offsetHeight + 'px' : '0px';
+}
+window.addEventListener('resize', syncStickyNav);
+syncStickyNav();
+function scrollPageTo(y) {
+    const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    window.scrollTo({ top: Math.max(0, Math.round(y)), behavior: reduce ? 'auto' : 'smooth' });
+}
+function scrollToFormCard(preferField) {
+    const card = $('cccdFormCard');
+    if (!card || $('tab-cccd').hidden) return;
+    const off = stickyTopOffset();
+    let y = card.getBoundingClientRect().top + window.scrollY - off;
+    if (preferField) {
+        // ô cần soát nằm ngoài màn hình khi canh theo đầu form -> canh theo chính ô đó
+        const r = preferField.getBoundingClientRect();
+        if (r.bottom + window.scrollY - y > window.innerHeight - off - 24) y = r.top + window.scrollY - off - 70;
+    }
+    scrollPageTo(y);
+    card.classList.remove('review-flash'); void card.offsetWidth; card.classList.add('review-flash');
+}
+function goToReview() {
+    if ($('tab-cccd').hidden) return;
+    const cam = window.__CardCam;
+    ReviewNav.camWasOn = !!(cam && cam.isRunning());
+    if (cam) cam.pause();
+    const first = document.querySelector('#cccdFormCard .need-check');
+    scrollToFormCard(first);
+    // Máy tính có chuột: đặt sẵn con trỏ vào ô viền vàng đầu tiên (hoặc ô Điện thoại còn trống).
+    // Máy cảm ứng thì không, để bàn phím ảo không bật lên che màn hình.
+    if (window.matchMedia && window.matchMedia('(pointer: fine)').matches) {
+        const f = first || ($('fPhone').value ? null : $('fPhone'));
+        if (f) setTimeout(() => { try { f.focus({ preventScroll: true }); } catch (e) {} }, 400);
+    }
+}
+function backToCapture(opts) {
+    opts = opts || {};
+    if (currentTabName() !== 'cccd') switchTab('cccd');
+    try { if (document.activeElement && document.activeElement.blur) document.activeElement.blur(); } catch (e) {}
+    const cam = window.__CardCam;
+    // Đang dùng camera -> canh khung camera; không dùng camera (tải ảnh) -> về đầu màn Quét+Chụp (nút tải ảnh 2 mặt, bật camera)
+    const camUsed = !!(cam && (cam.isRunning() || ReviewNav.camWasOn));
+    const target = camUsed ? $('camCard') : $('tab-cccd');
+    scrollPageTo(target ? target.getBoundingClientRect().top + window.scrollY - stickyTopOffset() : 0);
+    if (cam) {
+        if (cam.isRunning()) cam.resume();
+        else if (ReviewNav.camWasOn) cam.start();   // camera bị tắt khi chuyển tab / tắt màn hình lúc đang soát -> bật lại
+        if (opts.saved && camUsed) cam.armForNext(opts.savedQr);   // thẻ vừa lưu còn trong khung thì không chụp lại
+    }
+    ReviewNav.camWasOn = false;
+}
+// Sau khi Lưu / Huỷ sửa: hồ sơ mở từ tab khác (Danh sách CIF, Kho A4, QR) thì quay về đúng tab đó; còn lại quay về màn chụp/quét
+function returnAfterForm(fromTab, opts) {
+    if (fromTab && fromTab !== 'cccd') {
+        switchTab(fromTab);
+        window.scrollTo({ top: 0, behavior: 'auto' });
+        ReviewNav.camWasOn = false;
+    } else backToCapture(opts);
+}
+$('btnBackToCam').onclick = () => backToCapture();
+
 async function runFullCccdAnalysis(opts) {
     opts = opts || {};
     const d = AppState.draft;
@@ -6475,6 +6596,7 @@ async function runFullCccdAnalysis(opts) {
         await refreshDraftA4Preview();
         toast(res.qrRaw ? '✅ Đã đọc từ mã QR! Kiểm tra nhanh rồi bấm Lưu.'
             : (nCheck ? '⚠️ Đã đọc bằng OCR — soát lại ' + nCheck + ' ô viền vàng trước khi Lưu' : '✅ Đã đọc xong bằng OCR! Kiểm tra nhanh rồi bấm Lưu.'), 3800);
+        goToReview();   // tự chuyển tới form Kê khai để soát
     } catch (err) {
         setBusy(null);
         console.error(err);
@@ -6577,13 +6699,19 @@ function clearDraftForm() {
     if (window.__CardCam) window.__CardCam.resetForNext();
 }
 $('btnNewCustomerForm').onclick = clearDraftForm;
-$('btnCancelEdit').onclick = clearDraftForm;
+$('btnCancelEdit').onclick = () => {
+    const from = AppState.editReturnTab;
+    clearDraftForm();
+    AppState.editReturnTab = null;
+    returnAfterForm(from);
+};
 
 function loadCustomerIntoTab2ForEdit(uid) {
     const c = AppState.customers.find(x => x.uid === uid);
     if (!c) return;
     clearDraftForm();
     AppState.editingId = c.uid;
+    AppState.editReturnTab = currentTabName();   // để Lưu / Huỷ sửa xong quay về đúng tab đã mở hồ sơ
     AppState.draft.frontOrigUrl = c.frontImg;
     AppState.draft.frontCroppedUrl = c.frontImg;
     AppState.draft.backOrigUrl = c.backImg;
@@ -6660,7 +6788,11 @@ $('btnSaveAndNext').onclick = async () => {
     }
     updateBadges();
     saveSessionSoon();
+    const from = AppState.editingId ? AppState.editReturnTab : null;
+    const savedQr = AppState.draft.qrRaw || '';
     clearDraftForm();
+    AppState.editReturnTab = null;
+    returnAfterForm(from, { saved: true, savedQr });   // KH mới: quay lại màn chụp/quét cho khách tiếp theo; sửa từ danh sách: về lại danh sách
 };
 
 // Xuất lẻ tờ A4 ngay tại Tab 2
@@ -6813,7 +6945,7 @@ async function renderA4Gallery() {
         };
     });
     grid.querySelectorAll('[data-edit]').forEach(b => {
-        b.onclick = () => { loadCustomerIntoTab2ForEdit(b.dataset.edit); switchTab('cccd'); };
+        b.onclick = () => { loadCustomerIntoTab2ForEdit(b.dataset.edit); switchTab('cccd'); scrollToFormCard(); };
     });
     grid.querySelectorAll('[data-pdf]').forEach(b => {
         b.onclick = async () => {
@@ -7016,6 +7148,7 @@ function renderCifTable() {
             const uid = e.target.closest('tr').dataset.uid;
             loadCustomerIntoTab2ForEdit(uid);
             switchTab('cccd');
+            scrollToFormCard();
         };
     });
     tbody.querySelectorAll('[data-act="del"]').forEach(b => {
